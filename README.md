@@ -7,9 +7,11 @@ VASP_tool is a Python library designed to streamline the analysis and visualizat
 - Regular and spin-polarized band structure visualization.
   - Automatic handling of Fermi-level shifts.
   - High symmetry k-point annotations.
+  - Projected bands for groups of atoms.
   - Density of States (DOS) Analysis
 
 - Regular DOS with support for spin polarization.
+  - Projected DOS by group of atoms, element or orbital.
   - Smoothing and peak broadening using Savitzky-Golay filters and Gaussian functions.
   - Flexible orientations (vertical and horizontal plots).
   - Highly Customizable Plots
@@ -75,11 +77,42 @@ dos.plot_regular_dos(
 ```
 The curve is smoothed by default, which lowers narrow peaks. To plot the values exactly as in the file, use `smoothing_method=None, broadening_method=None`. `window_length` and `broadening_sigma` are in energy grid points, not in eV.
 
+### Projected Bands
+Marker area shows the weight of each group of atoms (vaspkit `PBAND` files).
+```python
+tool = VASP_tool(
+    files_path="path/to/projected_band", 
+    spin_polarization=True, 
+    function="Projected band", 
+    fermi_level="VBM"
+)
+fig, ax = tool.plot_projected_band(projection_scale=100, ylim=(-3, 3))
+```
+Files such as `PBAND_SUM_UP_1.dat` and `PBAND_SUM_DW_1.dat` are read as group `1`. For other names, list the groups, for example `groups=["Mo", "S"]` for `PBAND_Mo.dat` and `PBAND_S.dat`.
+
+### Projected DOS
+```python
+tool = VASP_tool(
+    files_path="path/to/PDOS", 
+    spin_polarization=True, 
+    function="Projected DOS", 
+    groups=["Frame", "Pyridine"]    # PDOS_Frame_UP.dat, PDOS_Frame_DW.dat, ...
+)
+fig, ax = tool.plot_projected_dos(xlim=(-30, 30), ylim=(-2, 2), group_colors={"Frame": "green"})
+```
+A group can also be an element (`groups=["C", "H"]` for `PDOS_C_UP.dat` and so on). To split the groups into s, p, d and f, use `plot_projected_dos(orbitals=True)`, or `orbitals=["s", "p"]` for some of them. The values are in `tool.proj_orbitals["C"]["UP"]["p"]`.
+
+The projected DOS of all atoms does not add up to the total DOS exactly, because VASP projects only inside spheres around the atoms.
+
 ## Input Requirements
 - For Band Structure:
 Files with names containing KLABELS, KLINES, and REFORMATTED (without spin polarization) or UP and DW (with spin polarization).
 - For DOS:
-A file with a name containing TDOS. The integrated DOS (ITDOS.dat) is skipped. Projected DOS is not supported yet.
+A file with a name containing TDOS. The integrated DOS (ITDOS.dat) is skipped.
+- For Projected Bands:
+KLABELS, KLINES and PBAND files.
+- For Projected DOS:
+PDOS files with the group name in the file name, and UP or DW for spin polarization. The integrated DOS (IPDOS) is skipped.
 
 If several files match, the standard vaspkit name is used first. Figures and projected band files (PBAND) are skipped.
 Ensure files are named appropriately and placed in the same directory specified by files_path.
