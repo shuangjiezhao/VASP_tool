@@ -4,12 +4,16 @@ Created on Mon May 13 14:57:47 2024
 
 @author: Shuangjie Zhao
 """
+import collections
+import gzip
 import itertools
 import os
 import re
 import warnings
+import xml.etree.ElementTree as ET
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
 from matplotlib.colors import is_color_like, to_rgb
 from matplotlib.ticker import MaxNLocator
 from scipy.signal import savgol_filter
@@ -22,6 +26,9 @@ NOT_DATA = (".PNG", ".JPG", ".JPEG", ".PDF", ".SVG", ".EPS", ".TIF", ".TIFF", ".
 GROUP_COLORS = {"frame": "green", "pyridine": "blue"}
 OTHER_COLORS = ("tab:orange", "tab:purple", "tab:cyan", "tab:brown", "tab:pink", "tab:olive",
                 "black", "gold", "navy", "teal")
+
+# Names that stand for several d orbitals
+ORBITAL_SETS = {"t2g": ("dxy", "dyz", "dxz"), "eg": ("dz2", "dx2-y2")}
 
 # A band may pass E_F by this much (eV) and still count as fully occupied or empty.
 # VASP can place E_F exactly on a band edge, where rounding decides the sign.
@@ -160,10 +167,53 @@ def _find_projected_bands(files_path, spin_polarization):
             for spin, groups in files.items()}
 
 
+def _orbital_name(name):
+    """Gives an orbital the same name for every VASP and vaspkit version."""
+    name = name.strip().lower()
+    return "dx2-y2" if name in ("x2-y2", "dx2") else name
+
+
+def _matching_orbitals(wanted, available):
+    """Returns the available orbitals that a name such as "pz", "p", "eg" or "px,py" stands for."""
+    found = []
+    for name in wanted.split(","):
+        name = _orbital_name(name)
+        if name in available:
+            matches = [name]
+        elif name in ORBITAL_SETS:
+            matches = [orbital for orbital in ORBITAL_SETS[name] if orbital in available]
+            matches = matches if len(matches) == len(ORBITAL_SETS[name]) else []
+        else:
+            matches = [orbital for orbital in available if name in ("s", "p", "d", "f") and orbital[0] == name]
+        if not matches:
+            hint = " VASP writes single orbitals such as pz only with LORBIT=11." if set(available) <= set("spdf") else ""
+            raise ValueError(f"There are no {name} columns. Available: {', '.join(available) or 'none'}.{hint}")
+        found += matches
+    return list(dict.fromkeys(found))
+
+
+def _named_columns(header, data, first, path):
+    """Splits a vaspkit table into {orbital: values} and the total. Columns before first are not orbitals."""
+    names = [_orbital_name(name) for name in header]
+    if len(names) != data.shape[1]:
+        return {}, data[:, -1]
+    if "tot" not in names:
+        if data.shape[1] > first + 1:
+            warnings.warn(f"{path} has no 'tot' column. Using its last column, {header[-1]}.", stacklevel=6)
+        return {}, data[:, -1]
+    orbitals = {name: data[:, column] for column, name in enumerate(names)
+                if column >= first and name != "tot" and name[0] in "spdf"}
+    return orbitals, data[:, names.index("tot")]
+
+
 def _read_projected_band(path):
-    """Reads a vaspkit PBAND file. Returns the k-path, and the energies and total weights with one column per band."""
+    """Reads a vaspkit PBAND file.
+
+    Returns the k-path, and the energies, the total weights and the weights per orbital with one column per band.
+    """
     blocks = [[]]
     with open(path) as f:
+        header = f.readline().replace("#", " ").split()
         for line in f:
             if line.strip() and not line.lstrip().startswith("#"):
                 blocks[-1].append([float(x) for x in line.split()])
@@ -177,35 +227,338 @@ def _read_projected_band(path):
     kpath = blocks[0][:, 0]
     if not all(np.allclose(block[:, 0], kpath) for block in blocks):
         raise ValueError(f"The bands in {path} do not share one k-path.")
-    return kpath, np.column_stack([b[:, 1] for b in blocks]), np.column_stack([b[:, -1] for b in blocks])
+    orbitals, total = _named_columns(header, np.concatenate(blocks), 2, path)
+    shape = (len(blocks), len(kpath))
+    return (kpath, np.column_stack([block[:, 1] for block in blocks]), total.reshape(shape).T,
+            {name: values.reshape(shape).T for name, values in orbitals.items()})
 
 
 def _read_projected_dos(path):
-    """Reads a vaspkit PDOS file. Returns the energies, the total DOS and the DOS per orbital type.
-
-    The orbital types are s, p, d and f, as far as the file has them. For example, p is py + pz + px.
-    """
+    """Reads a vaspkit PDOS file. Returns the energies, the total DOS and the DOS of every orbital in the file."""
     with open(path) as f:
-        header = f.readline().replace("#", " ").lower().split()
+        header = f.readline().replace("#", " ").split()
     data = np.loadtxt(path, skiprows=1)
-    energy, total, orbitals = data[:, 0], data[:, -1], {}
-    if len(header) != data.shape[1] or data.shape[1] == 2:
-        return energy, total, orbitals
-    if "tot" not in header:
-        warnings.warn(f"{path} has no 'tot' column. Using its last column, {header[-1]}.", stacklevel=5)
-        return energy, total, orbitals
-
-    total = data[:, header.index("tot")]
-    for column, name in enumerate(header[1:], start=1):
-        name = "d" if name == "x2-y2" else name
-        if name != "tot" and name[0] in "spdf":
-            orbitals[name[0]] = orbitals.get(name[0], 0) + data[:, column]
+    orbitals, total = _named_columns(header, data, 1, path)
     if orbitals:
         difference = np.abs(sum(orbitals.values()) - total).max()
         if difference > 1e-3 * np.abs(total).max() + 1e-5 * len(header):
             warnings.warn(f"The orbitals in {path} do not add up to its 'tot' column (difference up to "
                           f"{difference:.3g}).", stacklevel=5)
-    return energy, total, orbitals
+    return data[:, 0], total, orbitals
+
+
+class _VaspkitProjection:
+    """Weights or DOS of the groups that vaspkit was run for: data[group][spin] = (total, {orbital: values})."""
+
+    def __init__(self, data, energies=None):
+        self.data = data
+        self.energies = energies  # {spin: {group: band energies}}
+        self.defaults = list(data)
+
+    def bands(self, atoms, spin):
+        groups = self._groups(atoms)
+        first = self.energies[spin][groups[0]]
+        for group in groups[1:]:
+            other = self.energies[spin][group]
+            if other.shape != first.shape or not np.allclose(other, first):
+                raise ValueError(f"{groups[0]} and {group} do not have the same bands.")
+        return first
+
+    def _groups(self, atoms):
+        known = {name.lower(): name for name in self.data}
+        parts = [part.strip() for part in atoms.split(",")] if isinstance(atoms, str) else [str(a) for a in atoms]
+        unknown = [part for part in parts if part not in self.data and part.lower() not in known]
+        if unknown:
+            raise ValueError(f"No data for {', '.join(unknown)}. Groups that were read: {', '.join(self.data)}. "
+                             'To select other atoms, read vasprun.xml with source="vasprun".')
+        return list(dict.fromkeys(part if part in self.data else known[part.lower()] for part in parts))
+
+    def orbitals(self, atoms):
+        """Names of the orbitals that every file of these groups has."""
+        files = [spin[1] for group in self._groups(atoms) for spin in self.data[group].values()]
+        return [name for name in files[0] if all(name in orbitals for orbitals in files)]
+
+    def values(self, atoms, orbitals=None):
+        """Returns {spin: values}, summed over groups and orbitals. No orbitals means the total."""
+        groups = self._groups(atoms)
+        names = _matching_orbitals(orbitals, self.orbitals(atoms)) if orbitals else None
+        result = {}
+        for group in groups:
+            if set(self.data[group]) != set(self.data[groups[0]]):
+                raise ValueError(f"{groups[0]} and {group} do not have the same spin channels.")
+            for spin, (total, parts) in self.data[group].items():
+                values = total if names is None else sum(parts[name] for name in names)
+                result[spin] = result[spin] + values if spin in result else values
+        return result
+
+
+class _VasprunProjection:
+    """Weights or DOS of every atom and orbital: data[spin] has the atoms and orbitals as its last two axes."""
+
+    def __init__(self, data, elements, orbital_names, groups, first_index, energies=None):
+        self.data = data
+        self.energies = energies  # {spin: band energies}
+        self.elements = elements
+        self.orbital_names = orbital_names
+        self.first_index = first_index
+        self.groups = {}
+        for name, atoms in (groups or {}).items():
+            self.groups[name] = self.atoms(atoms)
+        self.defaults = list(self.groups) or list(dict.fromkeys(elements))
+
+    def atoms(self, atoms):
+        """Returns the positions in the file, from 0, of atoms such as "C,N", "1-12,15", [1, 2, 3] or a group."""
+        if isinstance(atoms, str):
+            atoms = atoms.split(",")
+        elif isinstance(atoms, (int, np.integer)):
+            atoms = [atoms]
+        count = len(self.elements)
+        last = count - 1 + self.first_index
+        chosen = set()
+        for atom in atoms:
+            if isinstance(atom, (bool, np.bool_)) or not isinstance(atom, (str, int, np.integer)):
+                raise ValueError(f"{atom!r} is not an atom index, element or group.")
+            name = str(atom).strip()
+            group = name if name in self.groups else {g.lower(): g for g in self.groups}.get(name.lower())
+            numbers = re.fullmatch(r"(-?\d+)(?:-(\d+))?", name)
+            if name in ("", "all"):
+                chosen.update(range(count))
+            elif group is not None:
+                chosen.update(self.groups[group])
+            elif name in self.elements:
+                chosen.update(i for i, element in enumerate(self.elements) if element == name)
+            elif numbers:
+                start = int(numbers.group(1))
+                end = int(numbers.group(2) or start)
+                if not self.first_index <= start <= end <= last:
+                    raise ValueError(f"There is no atom {name}. The atoms are {self.first_index} to {last}; "
+                                     "use first_index=0 if your indices count from 0, as in ASE.")
+                chosen.update(range(start - self.first_index, end - self.first_index + 1))
+            else:
+                known = ", ".join(list(self.groups) + list(dict.fromkeys(self.elements)))
+                raise ValueError(f"{name} is not an atom index, element or group. Known names: {known}.")
+        return sorted(chosen)
+
+    def bands(self, atoms, spin):
+        return self.energies[spin]
+
+    def orbitals(self, atoms):
+        return self.orbital_names
+
+    def values(self, atoms, orbitals=None):
+        """Returns {spin: values}, summed over atoms and orbitals. No orbitals means all of them."""
+        atoms = self.atoms(atoms)
+        names = _matching_orbitals(orbitals, self.orbital_names) if orbitals else self.orbital_names
+        columns = [self.orbital_names.index(name) for name in names]
+        # Atom by atom, because a copy of all chosen atoms can be large
+        return {spin: sum(data[..., atom, columns].sum(axis=-1, dtype=float) for atom in atoms)
+                for spin, data in self.data.items()}
+
+
+class _Vasprun:
+    """Reads the parts of vasprun.xml that projected bands or projected DOS need."""
+
+    def __init__(self, path, read_bands, fermi_energy=None, energy_range=None):
+        self.path = path
+        self.read_bands = read_bands
+        self.energy_range = energy_range
+        self.elements, self.rec_basis, self.efermi = [], None, fermi_energy
+        self.fermi_energy = fermi_energy
+        self.kpoints, self.k_used, self.divisions, self.mesh = None, None, None, None
+        self.eigenvalues = None  # {spin: energies}, one row per k-point and one column per band
+        self.weights, self.bands_kept, self.orbital_names = None, None, []
+        self.dos_energy, self.total_dos, self.partial_dos = None, None, None
+
+        parser = ET.XMLPullParser(events=("start", "end"))
+        self._skipping = 0
+        try:
+            with (gzip.open if path.lower().endswith(".gz") else open)(path, "rb") as f:
+                for number, line in enumerate(f):
+                    tag = line.strip()
+                    if tag.startswith(b"<projected"):  # Too large for the XML parser, so it is read line by line
+                        self._handle(parser)  # The eigenvalues and the Fermi energy come first
+                        if tag == b"<projected>" and self.eigenvalues is not None:
+                            self._read_weights(f)
+                        else:  # The projections on a KPOINTS_OPT path are skipped as well
+                            end = b"</" + re.match(rb"<(\w+)", tag).group(1) + b">"
+                            for skipped in f:
+                                if skipped.strip() == end:
+                                    break
+                        continue
+                    parser.feed(line)
+                    if number % 1000 == 0:
+                        self._handle(parser)
+                parser.close()
+                self._handle(parser)
+        except (ET.ParseError, EOFError) as error:
+            raise ValueError(f"{path} is incomplete, probably because VASP was stopped: {error}") from error
+
+    def _handle(self, parser):
+        for event, element in parser.read_events():
+            is_opt = element.get("comment") == "kpoints_opt" or element.tag.endswith("_kpoints_opt")
+            if event == "start":
+                self._skipping += is_opt
+            elif is_opt:
+                self._skipping -= 1
+                element.clear()
+            elif self._skipping:
+                continue
+            elif element.tag == "atominfo":
+                rows = element.findall("array[@name='atoms']/set/rc")
+                self.elements = [row.find("c").text.strip() for row in rows]
+            elif element.tag == "kpoints":
+                self._read_kpoints(element)
+            elif element.tag == "structure":
+                self.rec_basis = _numbers(element.findall("crystal/varray[@name='rec_basis']/v"))
+            elif element.tag == "eigenvalues" and self.read_bands:
+                spins = element.findall("array/set/set")
+                self.eigenvalues = {spin: np.array([_numbers(k.findall("r"))[:, 0] for k in block])[self.k_used]
+                                    for spin, block in zip(_spin_names(len(spins)), spins)}
+            elif element.tag == "dos":
+                self._read_dos(element)
+            if event == "end" and element.tag in ("scstep", "calculation", "eigenvalues", "dos"):
+                element.clear()
+
+    def _read_kpoints(self, element):
+        generation = element.find("generation")
+        if generation is not None:
+            self.mesh = generation.get("param") if generation.get("param") != "listgenerated" else None
+            divisions = generation.find("i[@name='divisions']")
+            self.divisions = int(divisions.text) if divisions is not None else None
+        self.kpoints = _numbers(element.findall("varray[@name='kpointlist']/v"))
+        weights = _numbers(element.findall("varray[@name='weights']/v"))[:, 0]
+        self.k_used = np.arange(len(weights))
+        if (weights == 0).any() and (weights > 0).any():  # Hybrid functional: the path has the weight 0
+            self.k_used = np.flatnonzero(weights == 0)
+            self.divisions = self.mesh = None
+        self.kpoints = self.kpoints[self.k_used]
+
+    def _read_dos(self, element):
+        if self.fermi_energy is None:
+            self.efermi = float(element.find("i[@name='efermi']").text)
+        if self.read_bands or element.find("partial") is None:
+            return
+        spins = element.findall("total/array/set/set")
+        names = _spin_names(len(spins))
+        total = [_numbers(spin.findall("r")) for spin in spins[:len(names)]]
+        self.dos_energy = total[0][:, 0]
+        self.total_dos = {name: values[:, 1] for name, values in zip(names, total)}
+        fields = element.findall("partial/array/field")
+        self.orbital_names = [_orbital_name(field.text) for field in fields][1:]
+        ions = [[_numbers(spin.findall("r")) for spin in ion[:len(names)]]
+                for ion in element.findall("partial/array/set/set")]
+        if ions:
+            energies = ions[0][0][:, 0]
+            if energies.shape != self.dos_energy.shape or not np.allclose(energies, self.dos_energy):
+                raise ValueError(f"The partial and total DOS in {self.path} have different energies.")
+            self.partial_dos = {name: np.stack([ion[i][:, 1:] for ion in ions], axis=1)  # energy, atom, orbital
+                                for i, name in enumerate(names)}
+
+    def _read_weights(self, f):
+        """Reads the projection of every band on every atom and orbital, for the bands inside energy_range."""
+        spins = list(self.eigenvalues)
+        bands = np.arange(self.eigenvalues[spins[0]].shape[1])
+        if self.energy_range is not None and self.efermi is not None:
+            low, high = self.energy_range
+            inside = [(e - self.efermi >= low) & (e - self.efermi <= high) for e in self.eigenvalues.values()]
+            bands = np.flatnonzero(np.any([i.any(axis=0) for i in inside], axis=0))
+        self.bands_kept = bands
+        band_position = {band: i for i, band in enumerate(bands)}
+        k_position = {k: i for i, k in enumerate(self.k_used)}
+        count = len(self.elements)
+
+        for line in f:  # The section starts with a copy of the eigenvalues
+            if b"</eigenvalues>" in line:
+                break
+        self.orbital_names, self.weights = [], None
+        spin = k = None
+        expected = seen = 0
+        for line in f:
+            tag = line.strip()
+            if tag == b"</projected>":
+                break
+            if tag.startswith(b"<field>"):
+                self.orbital_names.append(_orbital_name(re.sub(rb"<.*?>", b"", tag).decode()))
+            elif tag.startswith(b"<set comment="):
+                kind, number = re.search(rb'"([a-z]+)\s*(\d+)"', tag).groups()
+                number = int(number) - 1
+                if kind == b"spin":
+                    spin = number
+                elif kind == b"kpoint":
+                    k = k_position.get(number)
+                elif kind == b"band":
+                    rows = itertools.islice(f, count)
+                    if spin >= len(spins) or k is None or number not in band_position:
+                        collections.deque(rows, maxlen=0)  # Spins 2 to 4 are the magnetization of a SOC run
+                        continue
+                    if self.weights is None:
+                        shape = (len(self.k_used), len(bands), count, len(self.orbital_names))
+                        self.weights = {name: np.zeros(shape, dtype=np.float32) for name in spins}
+                        expected = len(spins) * shape[0] * shape[1]
+                    text = b"".join(rows).replace(b"<r>", b" ").replace(b"</r>", b" ")
+                    values = text.split()
+                    if len(values) != count * len(self.orbital_names):
+                        break  # The file ends here
+                    self.weights[spins[spin]][k, band_position[number]] = np.reshape(
+                        np.array(values, dtype=np.float32), (count, -1))
+                    seen += 1
+        if seen != expected:
+            raise ValueError(f"{self.path} is incomplete: it has the projections of {seen} of {expected} states.")
+
+
+def _spin_names(count):
+    """1 set: no spin polarization. 2: up and down. 4: spin-orbit coupling, where the first set is the total."""
+    return ("UP", "DW") if count == 2 else ("TOTAL",)
+
+
+def _numbers(elements):
+    """Converts XML rows of numbers to an array."""
+    return np.array([element.text.split() for element in elements], dtype=float)
+
+
+def _k_axis(kpoints, rec_basis, divisions):
+    """Turns fractional k-points along a path into distances (1/Angstrom, as in vaspkit).
+
+    Returns the distances and the high-symmetry points as (distance, k-points at this distance). Two different
+    k-points share a distance where the path jumps, such as M|K.
+    """
+    count = len(kpoints)
+    steps = np.diff(kpoints @ rec_basis * 2 * np.pi, axis=0)
+    lengths = np.linalg.norm(steps, axis=1)
+    if divisions and count % divisions == 0:  # Line mode: every segment has the same number of points
+        joints = set(range(divisions - 1, count - 1, divisions))
+        corners = set()
+    else:  # List of k-points: find repeated points, jumps and corners
+        directions = steps / np.maximum(lengths, 1e-12)[:, None]
+        turn = [lengths[i] > 1e-6 and lengths[i + 1] > 1e-6 and directions[i] @ directions[i + 1] < 1 - 1e-6
+                for i in range(count - 2)]
+        joints = {i for i in range(count - 1) if lengths[i] <= 1e-6}
+        joints |= {i for i in range(1, count - 2) if lengths[i] > 3 * max(lengths[i - 1], lengths[i + 1]) > 3e-6}
+        corners = {i + 1 for i in range(count - 2) if turn[i] and i not in joints and i + 1 not in joints}
+    lengths[list(joints)] = 0
+    distance = np.concatenate([[0], np.cumsum(lengths)])
+    points = [(0,)] + [(i, i + 1) if i in joints else (i,) for i in sorted(joints | corners)] + [(count - 1,)]
+    return distance, [(distance[p[0]], p) for p in points]
+
+
+def _read_k_labels(files_path):
+    """Reads the names of high-symmetry points from KPOINTS or KPATH.in. Returns [(fractional k-point, name)]."""
+    labels = []
+    for name in ("KPOINTS", "KPATH.in"):
+        path = os.path.join(files_path, name)
+        if not os.path.isfile(path):
+            continue
+        with open(path, errors="replace") as f:
+            lines = f.read().splitlines()
+        if len(lines) < 5 or not lines[2].strip().lower().startswith("l") or \
+                not lines[3].strip().lower().startswith("r"):
+            continue  # Not a path in fractional coordinates
+        for line in lines[4:]:
+            words = line.replace("!", " ").replace("#", " ").split()
+            if len(words) >= 4:
+                point = words[-1].replace("\\", "").strip("$")
+                labels.append((np.array(words[:3], dtype=float), "Γ" if point.upper() == "GAMMA" else point))
+    return labels
 
 
 def _spin_colors(color):
@@ -238,7 +591,8 @@ def _smooth_dos(dos, smoothing_method, window_length, polyorder, broadening_meth
 
 
 class VASP_tool:
-    def __init__(self, files_path, spin_polarization=False, function = None, fermi_level=0, groups=None):
+    def __init__(self, files_path, spin_polarization=False, function = None, fermi_level=0, groups=None,
+                 source=None, energy_range=(-10, 10), fermi_energy=None, first_index=1):
         """
         Initializes the VASP_tool object and reads/processes data.
 
@@ -250,8 +604,20 @@ class VASP_tool:
             fermi_level (int or str, optional): Zero of energy for the bands. 0 keeps the Fermi level that
                 vaspkit already subtracted. "VBM" or "CBM" moves the zero to that band edge, taken over both
                 spin channels. A DOS always stays relative to the Fermi level. Defaults to 0.
-            groups (list of str, optional): Groups of atoms, as they appear in the names of the PDOS or PBAND
-                files, such as ["Frame", "Pyridine"] for PDOS_Frame_UP.dat. Required for "Projected DOS".
+            groups (list or dict, optional): Groups of atoms for the projected functions.
+                A list holds names as they appear in the names of vaspkit's PDOS or PBAND files, such as
+                ["Frame", "Pyridine"] for PDOS_Frame_UP.dat. A dict gives names to atoms of vasprun.xml, such as
+                {"Frame": "1-60", "Pyridine": [61, 62, 63], "Metal": "Cu"}.
+            source (str, optional): Where the projected functions read from. "vaspkit" reads PDOS or PBAND files.
+                "vasprun" reads vasprun.xml, where every atom and orbital can be selected. By default, vaspkit files
+                are used if the folder has them, unless groups is a dict.
+
+        These apply to vasprun.xml only:
+            energy_range (tuple, optional): Projections are kept for bands with an energy in this range (eV,
+                relative to the Fermi level). This saves memory. None keeps all bands.
+            fermi_energy (float, optional): Fermi energy in eV, such as that of the self-consistent run. Defaults to
+                the value in vasprun.xml.
+            first_index (int, optional): Index of the first atom. 1 as in VASP, vaspkit and VESTA, or 0 as in ASE.
         """
         if isinstance(fermi_level, str):
             fermi_level = fermi_level.upper()
@@ -270,6 +636,8 @@ class VASP_tool:
         self.high_symmetry = None  # Initialize high symmetry k-point labels and coordinates
         self.all_proj_bands, self.all_proj_weights = None, None  # Initialize projected band data
         self.proj_dos, self.proj_orbitals = None, None  # Initialize projected dos data
+        self._band_projection, self._dos_projection = None, None  # Atoms and orbitals that can be selected
+        self._total_dos = None  # Total DOS of vasprun.xml
         if function is None:
             return
         if isinstance(groups, str):
@@ -279,12 +647,18 @@ class VASP_tool:
             self._read_and_process_data_regularband(files_path, spin_polarization, fermi_level)  # Read and process data
         elif name == "regular dos":
             self._read_and_process_data_regulardos(files_path, spin_polarization, fermi_level)  # Read and process data
-        elif name == "projected band":
-            self._read_and_process_data_projectedband(files_path, spin_polarization, fermi_level, groups)  # Read and process data
-        elif name == "projected dos":
-            if not groups:
-                raise ValueError("The 'groups' argument is required for 'Projected DOS'.")
-            self._read_and_process_data_projecteddos(files_path, groups, spin_polarization, fermi_level)  # Read and process data
+        elif name in ("projected band", "projected dos"):
+            is_band = name == "projected band"
+            if self._use_vasprun(files_path, groups, source, "PBAND" if is_band else "PDOS"):
+                self._read_vasprun(files_path, is_band, fermi_level, groups, energy_range, fermi_energy, first_index)
+            elif fermi_energy is not None:
+                raise ValueError('fermi_energy needs source="vasprun". vaspkit files are already relative to E_F.')
+            elif is_band:
+                self._read_and_process_data_projectedband(files_path, spin_polarization, fermi_level, groups)
+            elif not groups:
+                raise ValueError("The 'groups' argument is required for 'Projected DOS' from vaspkit files.")
+            else:
+                self._read_and_process_data_projecteddos(files_path, groups, spin_polarization, fermi_level)
         else:
             raise ValueError('Invalid function. Choose "regular band", "regular DOS", "Projected band" or "Projected DOS".')
 
@@ -588,6 +962,199 @@ class VASP_tool:
             axis.set_ticks(np.arange(lim[0], lim[1] + step, step))
         set_lim(lim)
 
+##choose and read the source of the projected data
+    @staticmethod
+    def _vasprun_path(files_path):
+        """Returns the path of vasprun.xml or vasprun.xml.gz, or None."""
+        if os.path.isfile(files_path):
+            return files_path
+        names = [name for name in _list_names(files_path)
+                 if "VASPRUN" in name.upper() and name.upper().endswith((".XML", ".XML.GZ"))]
+        names.sort(key=lambda name: (name != "vasprun.xml", name != "vasprun.xml.gz", name))
+        return os.path.join(files_path, names[0]) if names else None
+
+    def _use_vasprun(self, files_path, groups, source, prefix):
+        """Decides if the projected data come from vasprun.xml or from vaspkit files."""
+        if source not in (None, "vaspkit", "vasprun"):
+            raise ValueError('Invalid source. Choose "vaspkit" or "vasprun".')
+        path = self._vasprun_path(files_path)
+        if source is None:
+            if isinstance(groups, dict) or os.path.isfile(files_path):
+                source = "vasprun"
+            else:
+                has_vaspkit_files = any(prefix in name.upper() for name in _list_names(files_path))
+                needs_groups = prefix == "PDOS" and not groups
+                source = "vaspkit" if path is None or (has_vaspkit_files and not needs_groups) else "vasprun"
+        if source == "vaspkit" and isinstance(groups, dict):
+            raise ValueError("groups must be a list of names for vaspkit files.")
+        if source == "vasprun" and path is None:
+            raise FileNotFoundError("The following files are missing: vasprun.xml")
+        return source == "vasprun"
+
+    def _read_vasprun(self, files_path, is_band, fermi_level, groups, energy_range, fermi_energy, first_index):
+        """Reads the projections of every atom and orbital from vasprun.xml."""
+        path = self._vasprun_path(files_path)
+        run = _Vasprun(path, is_band, fermi_energy, energy_range)
+        named = groups if isinstance(groups, dict) else None
+        if is_band:
+            if run.mesh:
+                raise ValueError(f"The k-points in {path} are a mesh, not a path. Use the vasprun.xml of the "
+                                 "band structure run.")
+            if run.efermi is None:
+                raise ValueError(f"{path} has no Fermi energy. Give it as fermi_energy.")
+            if run.weights is None:
+                if run.bands_kept is not None and len(run.bands_kept) == 0:
+                    raise ValueError(f"{path} has no bands inside energy_range.")
+                raise ValueError(f"{path} has no projections. Run VASP with LORBIT=11.")
+            self._set_k_axis(run, os.path.dirname(path))
+            spins = {spin: energies - run.efermi for spin, energies in run.eigenvalues.items()}
+            shift = self._band_edge(np.concatenate(list(spins.values()), axis=1), fermi_level)
+            energies = {spin: energies[:, run.bands_kept] - shift for spin, energies in spins.items()}
+            skipped = len(run.bands_kept) < run.eigenvalues[next(iter(spins))].shape[1]
+            self._kept_range = tuple(np.subtract(energy_range, shift)) if skipped else None
+            self._band_projection = _VasprunProjection(run.weights, run.elements, run.orbital_names, named, first_index,
+                                                      energies)
+            self.fermi_level = fermi_level
+        else:
+            if run.partial_dos is None:
+                raise ValueError(f"{path} has no projected DOS. Run VASP with LORBIT=11.")
+            self._keep_fermi_level(fermi_level)
+            self.energy = run.dos_energy - run.efermi
+            self._total_dos = run.total_dos
+            self._dos_projection = _VasprunProjection(run.partial_dos, run.elements, run.orbital_names, named, first_index)
+        projection = self._band_projection or self._dos_projection
+        if groups is not None and named is None:
+            projection.defaults = list(groups)
+
+        self.spin_polarized = len(projection.data) == 2
+        self.Fermi = 0
+        if is_band:
+            self.all_proj_bands = {"UP": {}, "DW": {}, "TOTAL": {}}
+            self.all_proj_weights = {"UP": {}, "DW": {}, "TOTAL": {}}
+            for name, _, spin, energies, weights in self._selected_bands(None, None, None):
+                self.all_proj_bands[spin][name], self.all_proj_weights[spin][name] = energies, weights
+        else:
+            self._store_dos(projection)
+
+    def _store_dos(self, projection):
+        """Stores the DOS of each group or element as proj_dos, and that of its s, p, d and f as proj_orbitals."""
+        self.proj_dos, self.proj_orbitals = {}, {}
+        for name, atoms, values in self._selected_values(projection, None, None):
+            self.proj_dos[name] = values
+            self.proj_orbitals[name] = {spin: {} for spin in values}
+            for kind in "spdf":
+                if any(orbital[0] == kind for orbital in projection.orbitals(atoms)):
+                    for spin, dos in projection.values(atoms, kind).items():
+                        self.proj_orbitals[name][spin][kind] = dos
+
+    def _set_k_axis(self, run, folder):
+        """Sets the k-path and the high-symmetry points. Their names come from KLABELS, KPOINTS or KPATH.in."""
+        self.kpath, points = _k_axis(run.kpoints, run.rec_basis, run.divisions)
+        labels = _read_k_labels(folder)
+        names = []
+        for _, indices in points:
+            point_names = []
+            for index in indices:
+                k = run.kpoints[index]
+                name = next((label for point, label in labels if np.allclose(point, k, atol=1e-4)), None)
+                point_names.append(name or ("Γ" if np.allclose(k, 0, atol=1e-6) else ""))
+            names.append("|".join(dict.fromkeys(point_names)).strip("|"))
+        self.KLABELS = np.array([position for position, _ in points])
+        path = os.path.join(folder, "KLABELS")
+        if not all(names) and os.path.isfile(path):
+            table = np.genfromtxt(path, skip_header=1, dtype=str, comments="*")
+            if table.ndim == 2 and len(table) == len(names) and \
+                    np.allclose(table[:, 1].astype(float), self.KLABELS, atol=5e-3 * self.kpath[-1]):
+                names = ["Γ" if name == "GAMMA" else name for name in table[:, 0]]
+        self.high_symmetry = np.array([[name, str(position)] for name, position in zip(names, self.KLABELS)])
+
+##select atoms, orbitals and spins
+    @staticmethod
+    def _parse_projections(projection, projections):
+        """Returns [(name, atoms, orbitals)] for the projections that a plot function was given."""
+        if projections is None:
+            projections = projection.defaults
+        if isinstance(projections, (str, tuple)):
+            projections = [projections]
+        items = projections.items() if isinstance(projections, dict) else [(None, spec) for spec in projections]
+        parsed = []
+        for name, spec in items:
+            if isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[1], str):
+                atoms, orbitals = spec  # Such as ([1, 2, 3], "pz")
+            elif isinstance(spec, str):
+                atoms, _, orbitals = spec.partition(":")  # Such as "C,N:pz"
+            else:
+                atoms, orbitals = spec, ""
+            if name is None:
+                text = atoms if isinstance(atoms, str) else ",".join(str(atom) for atom in np.atleast_1d(atoms))
+                name = "_".join(part.strip() for part in (text or "all", orbitals) if part.strip())
+            parsed.append((name, atoms.strip() if isinstance(atoms, str) else atoms, orbitals.replace(" ", "")))
+        if not parsed:
+            raise ValueError("No projections were given.")
+        return parsed
+
+    def _selected_values(self, projection, projections, orbitals):
+        """Returns [(name, atoms, {spin: values})]. orbitals splits every projection into orbitals."""
+        selected = []
+        for name, atoms, own_orbitals in self._parse_projections(projection, projections):
+            if not orbitals:
+                selected.append((name, atoms, projection.values(atoms, own_orbitals)))
+                continue
+            if own_orbitals:
+                raise ValueError(f"{name} already names orbitals, so it can't be split with the orbitals option.")
+            available = projection.orbitals(atoms)
+            split = [orbitals] if isinstance(orbitals, str) else orbitals
+            if orbitals is True:
+                split = [kind for kind in "spdf" if any(orbital[0] == kind for orbital in available)]
+                if not split:
+                    raise ValueError(f"There are no orbital columns for {name}.")
+            selected += [(f"{name}_{orbital}", atoms, projection.values(atoms, orbital)) for orbital in split]
+        names = [name for name, _, _ in selected]
+        if len(set(names)) < len(names):
+            raise ValueError("Two projections have the same name.")
+        return selected
+
+    def _selected_bands(self, projections, orbitals, spin):
+        """Returns [(name, number, spin, energies, weights)], sorted by spin."""
+        projection = self._band_projection
+        selected = self._selected_values(projection, projections, orbitals)
+        return [(name, number, channel, projection.bands(atoms, channel), values[channel])
+                for channel in self._chosen_spins(spin, [values for _, _, values in selected])
+                for number, (name, atoms, values) in enumerate(selected) if channel in values]
+
+    def get_projection(self, projection, spin=None):
+        """
+        Returns the numbers behind the projected plots.
+
+        Args:
+            projection: One selection, such as "C:pz", "1-12,15:p" or ([1, 2, 3], "px,py").
+            spin (str, optional): "up" or "down". By default, all spin channels are returned.
+
+        Returns:
+            For bands, {spin: (energies, weights)} with one row per k-point and one column per band.
+            For a DOS, {spin: dos} on the energies in self.energy. The spins are "UP" and "DW", or "TOTAL".
+        """
+        source = self._band_projection or self._dos_projection
+        if source is None:
+            raise ValueError('No projected data. Create the object with function="Projected band" or "Projected DOS".')
+        name, atoms, values = self._selected_values(source, [projection], None)[0]
+        values = {channel: values[channel] for channel in self._chosen_spins(spin, [values]) if channel in values}
+        if source is self._dos_projection:
+            return values
+        return {channel: (source.bands(atoms, channel), weights) for channel, weights in values.items()}
+
+    @staticmethod
+    def _chosen_spins(spin, values):
+        """Returns the spin channels to draw for spin = None, "up" or "down"."""
+        if spin is None:
+            return ("UP", "DW", "TOTAL")
+        channel = {"up": "UP", "down": "DW", "dw": "DW"}.get(str(spin).lower())
+        if channel is None:
+            raise ValueError(f"Invalid spin: {spin}.")
+        if not all(channel in v for v in values):
+            raise ValueError("The data have no spin channels, so leave out the spin option.")
+        return (channel,)
+
 ##process projected band data
     def _read_and_process_data_projectedband(self, files_path, spin_polarization, fermi_level, groups=None):
         """Reads vaspkit PBAND files.
@@ -607,24 +1174,31 @@ class VASP_tool:
         self.kpath = None
         self.all_proj_bands = {"UP": {}, "DW": {}, "TOTAL": {}}
         self.all_proj_weights = {"UP": {}, "DW": {}, "TOTAL": {}}
+        data = {}
         for spin, spin_files in files.items():
             for group, paths in spin_files.items():
-                bands, weights = [], []
+                bands, weights, orbitals = [], [], []
                 for path in paths:
-                    kpath, energies, weight = _read_projected_band(path)
+                    kpath, energies, weight, parts = _read_projected_band(path)
                     if self.kpath is None:
                         self.kpath = kpath
                     elif kpath.shape != self.kpath.shape or not np.allclose(kpath, self.kpath):
                         raise ValueError(f"{path} has a different k-path than the other PBAND files.")
                     bands.append(energies)
                     weights.append(weight)
+                    orbitals.append(parts)
                 self.all_proj_bands[spin][group] = np.concatenate(bands, axis=1)
                 self.all_proj_weights[spin][group] = np.concatenate(weights, axis=1)
+                data.setdefault(group, {})[spin] = (self.all_proj_weights[spin][group], {
+                    name: np.concatenate([parts[name] for parts in orbitals], axis=1)
+                    for name in orbitals[0] if all(name in parts for parts in orbitals)})
 
         all_bands = [bands for spin_bands in self.all_proj_bands.values() for bands in spin_bands.values()]
         shift = self._band_edge(np.concatenate(all_bands, axis=1), fermi_level)
         for bands in all_bands:
             bands -= shift  # Shift bands relative to Fermi level
+        self._band_projection = _VaspkitProjection(data, self.all_proj_bands)
+        self._kept_range = None
         self.fermi_level = fermi_level
         self.Fermi = 0
         self.spin_polarized = spin_polarization
@@ -639,41 +1213,66 @@ class VASP_tool:
                             xmargin=0, yticks=1, ytick_fontsize=16, xtick_fontsize=16,
                             marker_shapes=('o', 's'),
                             spin_colors=('blue', 'red', 'green', 'purple'),
-                            legend_size=None):
+                            legend_size=None, projections=None, orbitals=None, spin=None, style='bubble',
+                            group_colors=None):
         """
-        Plots the bands as markers whose area shows the weight of each group of atoms. Returns fig, ax.
+        Plots the bands with the weight of chosen atoms and orbitals. Returns fig, ax.
 
         Args:
+            projections (list or dict): What to show. Each entry names atoms, or atoms and orbitals after a colon:
+                "C" (element), "1-12,15" (atom indices), "Frame" (group), "C:pz", "Frame:p", "Cu:dxy,dx2-y2" or
+                ":pz" (all atoms). An entry can also be ([1, 2, 3], "pz"). A dict adds labels, such as
+                {"Carbon pz": "C:pz"}. Defaults to every group, or to every element for vasprun.xml.
+                For vaspkit files, the atoms are the names of the groups.
+            orbitals (True or list of str): Splits every projection into orbitals. True gives s, p, d and f, and a
+                list such as ["s", "pz"] gives these.
+            spin (str): "up" or "down" plots one spin channel. By default, both are plotted.
+            style (str): "bubble" draws markers whose area is the weight. "color" draws lines whose color is the
+                weight of one projection or, for two projections, their share: weight 1 / (weight 1 + weight 2).
+            group_colors (dict or list): Colors by name or in the order of the projections. Overrides spin_colors.
             projection_scale (float): Marker area, in points squared, for a weight of 1.
             marker_shapes (list): Marker for spin-up, and for spin-down or no spin polarization.
             spin_colors (list): One color per group, the same for both spin channels.
             legend_labels (list of str): One label per spin channel and group, in the order of the default legend.
             legend_size (float): Defaults to label_fontsize.
-            color_scales: Has no effect. It is accepted so that older scripts keep working.
+            color_scales (list): Colormaps for style="color": the first for spin-up or no spin polarization, and the
+                second for spin-down.
         """
-        if self.all_proj_bands is None:
+        if self._band_projection is None:
             raise ValueError('No projected band data. Create the object with function="Projected band".')
+        if style not in ("bubble", "color"):
+            raise ValueError("Invalid style. Choose 'bubble' or 'color'.")
+        selected = self._selected_bands(projections, orbitals, spin)
+        names = list(dict.fromkeys(name for name, *_ in sorted(selected, key=lambda entry: entry[1])))
+        if self._kept_range and ylim and (min(ylim) < self._kept_range[0] or max(ylim) > self._kept_range[1]):
+            warnings.warn("ylim goes beyond energy_range, so bands may be missing. Read the data again with a larger "
+                          "energy_range.", stacklevel=2)
         fig, ax = plt.subplots(figsize=figsize)
 
-        names = list(dict.fromkeys(group for groups in self.all_proj_bands.values() for group in groups))
-        for spin, groups in self.all_proj_bands.items():
-            for group, bands in groups.items():
-                weights = self.all_proj_weights[spin][group]
+        if style == 'color':
+            self._draw_colored_bands(fig, ax, selected, names, color_scales, ylim, label_fontsize, ytick_fontsize)
+        else:
+            if group_colors is not None:
+                colors = self._group_colors(names, group_colors)
+            else:
+                more = [color for color in OTHER_COLORS if color not in ('black', 'tab:purple')]
+                colors = [color for color, _ in zip(itertools.cycle([*spin_colors, *more]), names)]
+            for name, number, channel, bands, weights in selected:
                 ax.scatter(np.tile(self.kpath[:, None], bands.shape[1]), bands,
-                           s=np.maximum(weights, 0) * projection_scale,
-                           color=spin_colors[names.index(group) % len(spin_colors)],
-                           alpha=alpha, marker=marker_shapes[0] if spin == 'UP' else marker_shapes[1],
-                           label=f'{spin} {group}' if spin != 'TOTAL' else group)
+                           s=np.maximum(weights, 0) * projection_scale, color=colors[names.index(name)],
+                           alpha=alpha, marker=marker_shapes[0] if channel == 'UP' else marker_shapes[1],
+                           label=f'{channel} {name}' if channel != 'TOTAL' else name)
 
         self._set_band_axes(ax, sym_point_color, sym_point_linestyle, kline_linewidth, fermi_color, fermi_linewidth,
                             xmargin, ylim, yticks, xtick_fontsize, ytick_fontsize)
         ax.set_xlabel(x_label, fontsize=label_fontsize)
         ax.set_ylabel(self._energy_label() if y_label is None else y_label, fontsize=label_fontsize)
         ax.set_title(title, fontsize=label_fontsize)
-        # The handles are named, because the k-point lines would otherwise take the first labels
-        handles = list(ax.collections)
-        ax.legend(handles, legend_labels or [handle.get_label() for handle in handles], loc='upper right',
-                  fontsize=label_fontsize if legend_size is None else legend_size)
+        if style == 'bubble':
+            # The handles are named, because the k-point lines would otherwise take the first labels
+            handles = list(ax.collections)
+            ax.legend(handles, legend_labels or [handle.get_label() for handle in handles], loc='upper right',
+                      fontsize=label_fontsize if legend_size is None else legend_size)
 
         for spine in ax.spines.values():
             spine.set_linewidth(frame_linewidth)
@@ -682,6 +1281,53 @@ class VASP_tool:
             plt.savefig(save_path, dpi=dpi)
         plt.show()
         return fig, ax
+
+    def _draw_colored_bands(self, fig, ax, selected, names, color_scales, ylim, label_fontsize, tick_fontsize):
+        """Draws the bands as lines, colored by the weight of one projection or the share of two."""
+        if len(names) > 2:
+            raise ValueError(f"style='color' shows one or two projections, not {len(names)}: {', '.join(names)}.")
+        if isinstance(color_scales, str):
+            color_scales = [color_scales]
+        color_scales = color_scales or (['viridis', 'plasma'] if len(names) == 1 else ['coolwarm', 'PiYG'])
+        channels = list(dict.fromkeys(channel for _, _, channel, _, _ in selected))
+        # No line is drawn where the path jumps
+        steps = np.flatnonzero(np.diff(self.kpath) > 0)
+        lines = []
+        for channel in channels:
+            entries = [entry for entry in selected if entry[2] == channel]
+            bands = entries[0][3]
+            values = np.maximum(entries[0][4], 0)
+            if len(entries) == 2:
+                if entries[1][3].shape != bands.shape or not np.allclose(entries[1][3], bands):
+                    raise ValueError(f"{names[0]} and {names[1]} do not have the same bands.")
+                total = values + np.maximum(entries[1][4], 0)
+                values = np.divide(values, total, out=np.full(total.shape, np.nan), where=total > 0)
+            points = np.stack([np.broadcast_to(self.kpath[:, None], bands.shape), bands], axis=-1)
+            segments = np.stack([points[steps], points[steps + 1]], axis=2).reshape(-1, 2, 2)
+            colors = np.ma.masked_invalid((values[steps] + values[steps + 1]) / 2).ravel()
+            lines.append((channel, segments, colors))
+
+        largest = 1
+        if len(names) == 1:
+            low, high = (min(ylim), max(ylim)) if ylim else (-np.inf, np.inf)
+            visible = [colors[((segments[..., 1] >= low) & (segments[..., 1] <= high)).any(axis=1)]
+                       for _, segments, colors in lines]
+            largest = max([colors.max() for colors in visible if colors.size] + [1e-3])
+        for i, (channel, segments, colors) in enumerate(lines):
+            scale = color_scales[1] if channel == 'DW' and len(color_scales) > 1 else color_scales[0]
+            collection = LineCollection(segments, array=colors, cmap=scale, linewidths=2.5, capstyle='round')
+            collection.set_clim(0, largest)
+            ax.add_collection(collection)
+            bar = fig.colorbar(collection, ax=ax, pad=0.03)
+            spin_text = {'UP': ' (spin up)', 'DW': ' (spin down)'}.get(channel, '')
+            if len(names) == 2:
+                bar.set_ticks([0, 0.5, 1])
+                bar.set_ticklabels([names[1], '50:50', names[0]])
+                bar.set_label(spin_text.strip(), fontsize=label_fontsize * 0.8)
+            else:
+                bar.set_label(f'Weight of {names[0]}{spin_text}', fontsize=label_fontsize * 0.8)
+            bar.ax.tick_params(labelsize=tick_fontsize * 0.8)
+        ax.autoscale_view()
 
 ##process projected dos data
     def _read_and_process_data_projecteddos(self, files_path, groups, spin_polarization, fermi_level):
@@ -694,18 +1340,19 @@ class VASP_tool:
         self._keep_fermi_level(fermi_level)
         attributes = {"UP": "up_dos", "DW": "dw_dos", "TOTAL": "tot_dos"}
         self.energy = None
-        self.proj_dos, self.proj_orbitals = {}, {}
+        data = {}
         for group, paths in _find_group_files(files_path, groups, "PDOS", spin_polarization).items():
-            self.proj_dos[group], self.proj_orbitals[group] = {}, {}
+            data[group] = {}
             for spin, path in paths.items():
                 energy, dos, orbitals = _read_projected_dos(path)
                 if self.energy is None:
                     self.energy = energy
                 elif energy.shape != self.energy.shape or not np.allclose(energy, self.energy):
                     raise ValueError(f"{path} has different energies than the other PDOS files.")
-                self.proj_dos[group][spin] = dos
-                self.proj_orbitals[group][spin] = orbitals
+                data[group][spin] = (dos, orbitals)
                 setattr(self, f"{group}_{attributes[spin]}", dos)
+        self._dos_projection = _VaspkitProjection(data)
+        self._store_dos(self._dos_projection)
         self.spin_polarized = spin_polarization
 
     def plot_projected_dos(self, save_path=None, figsize=(6, 12),
@@ -718,38 +1365,47 @@ class VASP_tool:
                            smoothing_method='savgol', window_length=11, polyorder=2,
                            broadening_method='gaussian', broadening_sigma=0.1,
                            orientation='vertical', groups=None, legend_size=None, group_colors=None,
-                           orbitals=None):
+                           orbitals=None, projections=None, spin=None, show_total=False):
         """
-        Plots the DOS of each group of atoms. Returns fig, ax.
+        Plots the DOS of chosen atoms and orbitals. Returns fig, ax.
 
         Spin-up is a solid line on the positive side and spin-down a dashed line on the negative side.
         Limits, ticks, smoothing and orientation work as in plot_regular_dos.
 
         Args:
-            groups (list of str): The groups to plot. Defaults to all groups that were read.
-            orbitals (True or list of str): Splits every group into orbital types. True plots all types in the files,
-                and a list such as ["s", "p"] plots only those. By default, the total of each group is plotted.
+            projections (list or dict): What to show, as in plot_projected_band: "C", "1-12,15", "Frame", "C:pz",
+                "Frame:p", ([1, 2, 3], "pz") or a dict with labels. Defaults to every group, or to every element for
+                vasprun.xml.
+            groups (list of str): The same as projections, kept for older scripts.
+            orbitals (True or list of str): Splits every projection into orbitals. True gives s, p, d and f, and a
+                list such as ["s", "pz"] gives these.
+            spin (str): "up" or "down" plots one spin channel, and "total" the sum of both. By default, both are
+                plotted.
+            show_total (bool): Adds the total DOS of vasprun.xml in gray. It is larger than the sum of all
+                projections, because VASP projects only inside spheres around the atoms.
             group_colors (dict or list): Colors by group name, such as {"Frame": "green"}, or in the order of groups.
-                With orbitals, the names are such as "C_p" and the order is C_s, C_p, ..., H_s, ...
+                The names are those in the legend, such as "C_pz" for "C:pz".
             dos_color: Color of groups without spin polarization. Defaults to black for one group, and to
                 the group colors for several.
             legend_size (float): Defaults to label_fontsize - 4.
             spin_up_color, spin_down_color: Have no effect. They are accepted so that older scripts keep working.
         """
-        if self.proj_dos is None:
+        if self._dos_projection is None:
             raise ValueError('No projected DOS data. Create the object with function="Projected DOS".')
         if orientation not in ("vertical", "horizontal"):
             raise ValueError("Invalid orientation. Choose 'vertical' or 'horizontal'.")
         vertical = orientation == "vertical"
 
-        known = {name.lower(): name for name in self.proj_dos}
-        groups = list(self.proj_dos) if groups is None else [groups] if isinstance(groups, str) else groups
-        unknown = [group for group in groups if group.lower() not in known]
-        if unknown:
-            raise ValueError(f"No data for {', '.join(unknown)}. Groups that were read: {', '.join(self.proj_dos)}.")
-        data = [(group, self.proj_dos[known[group.lower()]]) for group in groups]
-        if orbitals:
-            data = [entry for group in groups for entry in self._split_orbitals(group, known[group.lower()], orbitals)]
+        if projections is None:
+            projections = groups
+        elif groups is not None:
+            raise ValueError("Give either projections or groups, not both.")
+        data = [(name, dos) for name, _, dos in self._selected_values(self._dos_projection, projections, orbitals)]
+        if str(spin).lower() == "total":
+            data = [(name, {"TOTAL": sum(self._upright(d) for d in dos.values())}) for name, dos in data]
+        else:
+            channels = self._chosen_spins(spin, [dos for _, dos in data])
+            data = [(name, {channel: d for channel, d in dos.items() if channel in channels}) for name, dos in data]
         colors = self._group_colors([name for name, _ in data], group_colors)
         if dos_color is None and len(data) == 1 and not group_colors:
             dos_color = 'black'
@@ -757,16 +1413,25 @@ class VASP_tool:
         smoothing = (smoothing_method, window_length, polyorder, broadening_method, broadening_sigma)
         curves = []
         for (name, dos), color in zip(data, colors):
-            if "TOTAL" in dos:
-                curves.append((_smooth_dos(dos["TOTAL"], *smoothing),
-                               dict(color=dos_color or color, label=f'{name}_total')))
-            else:
-                curves.append((_smooth_dos(self._upright(dos["UP"]), *smoothing),
-                               dict(color=color, linestyle='-', label=f'{name}_up')))
-                curves.append((-_smooth_dos(self._upright(dos["DW"]), *smoothing),
-                               dict(color=color, linestyle='--', label=f'{name}_dw')))
-        mirrored = any("UP" in dos for _, dos in data)
-        max_dos = 1.1 * max(np.abs(dos).max() for dos, _ in curves)
+            styles = {"TOTAL": dict(color=dos_color or color, label=f'{name}_total'),
+                      "UP": dict(color=color, linestyle='-', label=f'{name}_up'),
+                      "DW": dict(color=color, linestyle='--', label=f'{name}_dw')}
+            curves += [(channel, _smooth_dos(self._upright(d), *smoothing), styles[channel]) for channel, d in dos.items()]
+        if show_total:
+            if self._total_dos is None:
+                raise ValueError('show_total needs source="vasprun".')
+            total = {"TOTAL": sum(self._total_dos.values())} if "TOTAL" in data[0][1] else self._total_dos
+            curves += [(channel, _smooth_dos(total[channel], *smoothing),
+                        dict(color='gray', linestyle='--' if channel == "DW" else '-', alpha=0.7,
+                             label={"TOTAL": "Total", "UP": "Total_up", "DW": "Total_dw"}[channel]))
+                       for channel in data[0][1]]
+        curves = [(-dos if channel == "DW" else dos, style) for channel, dos, style in curves]
+        mirrored = any("DW" in dos for _, dos in data)
+        energy_lim = ylim if vertical else xlim
+        shown = np.ones(len(self.energy), dtype=bool)
+        if energy_lim is not None:  # A peak outside the plotted energies must not set the DOS limit
+            shown = (self.energy >= min(energy_lim)) & (self.energy <= max(energy_lim))
+        max_dos = 1.1 * max(np.abs(dos[shown]).max(initial=0) for dos, _ in curves) or 1
 
         fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
         self._draw_dos(ax, curves, max_dos, mirrored, vertical, line_linewidth, fermi_color, fermi_linewidth,
@@ -786,18 +1451,6 @@ class VASP_tool:
             plt.savefig(save_path, dpi=dpi)
         plt.show()
         return fig, ax
-
-    def _split_orbitals(self, label, group, orbitals):
-        """Returns the DOS of each orbital type of a group as (name, {spin: dos})."""
-        spins = self.proj_orbitals[group]
-        available = [orbital for orbital in "spdf" if all(orbital in spin for spin in spins.values())]
-        if orbitals is True:
-            orbitals = available
-        missing = [orbital for orbital in orbitals if orbital not in available]
-        if missing or not orbitals:
-            raise ValueError(f"The files of {group} have no {', '.join(missing) or 'orbital'} columns. "
-                             f"Available: {', '.join(available) or 'none'}.")
-        return [(f"{label}_{orbital}", {spin: dos[orbital] for spin, dos in spins.items()}) for orbital in orbitals]
 
     @staticmethod
     def _group_colors(groups, group_colors):
