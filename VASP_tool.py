@@ -82,7 +82,12 @@ def _spin_colors(color):
 
 
 def _smooth_dos(dos, smoothing_method, window_length, polyorder, broadening_method, broadening_sigma):
-    """Smooths a DOS curve and then broadens it. None switches either step off."""
+    """Smooths a DOS curve and then broadens it. None switches either step off.
+
+    The savgol filter leaves dips below zero beside sharp peaks. They are cut at zero, unless the file itself
+    has a negative DOS there (some VASP smearing methods give small negative values).
+    """
+    lower_bound = np.minimum(dos, 0)
     if smoothing_method == 'savgol':
         dos = savgol_filter(dos, window_length, polyorder)
     elif smoothing_method == 'convolution':
@@ -94,7 +99,7 @@ def _smooth_dos(dos, smoothing_method, window_length, polyorder, broadening_meth
         dos = gaussian_filter1d(dos, sigma=broadening_sigma)
     elif broadening_method is not None:
         raise ValueError("Invalid broadening_method. Choose 'gaussian' or None.")
-    return dos
+    return np.maximum(dos, lower_bound)
 
 
 class VASP_tool:
@@ -330,8 +335,7 @@ class VASP_tool:
             raise ValueError("Invalid orientation. Choose 'vertical' or 'horizontal'.")
         vertical = orientation == "vertical"
 
-        # The sign is set before smoothing: afterwards, the small dips below zero that smoothing leaves
-        # beside a sharp peak would be turned into extra peaks.
+        # The peaks must point up when smoothing, so that the dips it leaves beside them can be cut at zero
         smoothing = (smoothing_method, window_length, polyorder, broadening_method, broadening_sigma)
         if self.spin_polarized:
             colors = _spin_colors(line_color)

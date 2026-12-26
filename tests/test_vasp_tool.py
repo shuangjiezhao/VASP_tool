@@ -221,14 +221,22 @@ def test_dos_ignoring_vbm_warns(tmp_path):
 @pytest.mark.parametrize("sign", [1, -1])
 @pytest.mark.parametrize("orientation", ["vertical", "horizontal"])
 def test_smoothing_makes_no_extra_peaks(tmp_path, orientation, sign):
-    """Smoothing dips below zero beside a sharp peak. The dip must not be drawn as a peak."""
+    """Smoothing dips below zero beside a sharp peak. The dip must not be drawn as a peak of either spin."""
     write_dos(tmp_path, columns=(UP, sign * DOWN))
     load_dos(tmp_path).plot_regular_dos(orientation=orientation, xlim=(-40, 40), ylim=(-40, 40))
     get = "get_xdata" if orientation == "vertical" else "get_ydata"
     up, down = [getattr(line, get)() for line in plt.gca().get_lines()[:2]]
     from scipy.signal import savgol_filter
-    np.testing.assert_allclose(up, savgol_filter(UP, 11, 2), atol=1e-4)
-    np.testing.assert_allclose(down, -savgol_filter(DOWN, 11, 2), atol=1e-4)
+    np.testing.assert_allclose(up, savgol_filter(UP, 11, 2).clip(min=0), atol=1e-4)
+    np.testing.assert_allclose(down, -savgol_filter(DOWN, 11, 2).clip(min=0), atol=1e-4)
+
+
+def test_negative_dos_in_the_file_is_kept(tmp_path):
+    """Methfessel-Paxton smearing gives small negative values, which are data and not a smoothing dip."""
+    dos = UP - peak(-6, 2, sigma=0.5)
+    write_dos(tmp_path, columns=(dos, -DOWN))
+    load_dos(tmp_path).plot_regular_dos(ylim=(-8, 5))
+    assert plt.gca().get_lines()[0].get_xdata().min() == pytest.approx(-2, abs=0.05)
 
 
 @pytest.mark.parametrize("spin", [True, False])
