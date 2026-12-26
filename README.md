@@ -77,32 +77,60 @@ dos.plot_regular_dos(
 ```
 The curve is smoothed by default, which lowers narrow peaks. To plot the values exactly as in the file, use `smoothing_method=None, broadening_method=None`. `window_length` and `broadening_sigma` are in energy grid points, not in eV.
 
-### Projected Bands
-Marker area shows the weight of each group of atoms (vaspkit `PBAND` files).
-```python
-tool = VASP_tool(
-    files_path="path/to/projected_band", 
-    spin_polarization=True, 
-    function="Projected band", 
-    fermi_level="VBM"
-)
-fig, ax = tool.plot_projected_band(projection_scale=100, ylim=(-3, 3))
-```
-Files such as `PBAND_SUM_UP_1.dat` and `PBAND_SUM_DW_1.dat` are read as group `1`. For other names, list the groups, for example `groups=["Mo", "S"]` for `PBAND_Mo.dat` and `PBAND_S.dat`.
+### Projected Bands and Projected DOS
+Both functions can read VASP's `vasprun.xml` directly. There is no need to run vaspkit for every selection. VASP must be run with `LORBIT=11` (with `LORBIT=10`, only s, p and d are available, not single orbitals such as pz).
 
-### Projected DOS
 ```python
-tool = VASP_tool(
-    files_path="path/to/PDOS", 
-    spin_polarization=True, 
-    function="Projected DOS", 
-    groups=["Frame", "Pyridine"]    # PDOS_Frame_UP.dat, PDOS_Frame_DW.dat, ...
-)
-fig, ax = tool.plot_projected_dos(xlim=(-30, 30), ylim=(-2, 2), group_colors={"Frame": "green"})
-```
-A group can also be an element (`groups=["C", "H"]` for `PDOS_C_UP.dat` and so on). To split the groups into s, p, d and f, use `plot_projected_dos(orbitals=True)`, or `orbitals=["s", "p"]` for some of them. The values are in `tool.proj_orbitals["C"]["UP"]["p"]`.
+bands = VASP_tool("path/to/band_run", function="Projected band", source="vasprun",
+                  groups={"Frame": "1-60", "Pyridine": "61-70"})   # optional names for groups of atoms
+bands.plot_projected_band(projections=["Frame:pz", "Pyridine"], ylim=(-3, 3))
 
-The projected DOS of all atoms does not add up to the total DOS exactly, because VASP projects only inside spheres around the atoms.
+dos = VASP_tool("path/to/dos_run", function="Projected DOS", source="vasprun")
+dos.plot_projected_dos(projections=["C:pz", "N", "Cu:d"], show_total=True, ylim=(-3, 3))
+```
+
+`projections` is a list of selections, written as `atoms` or `atoms:orbitals`:
+
+| Selection | Meaning |
+|---|---|
+| `"C"`, `"C,N"` | elements |
+| `"5"`, `"1-12,15"` | atom indices, counted from 1 as in VASP, vaspkit and VESTA |
+| `"Frame"` | a group named in `groups` |
+| `"C:p"`, `"C:pz"`, `"1-12:px,py"` | orbitals of these atoms: s, p, d, f, or single ones |
+| `"Cu:t2g"`, `"Cu:eg"` | dxy + dyz + dxz, or dz2 + dx2-y2 |
+| `":pz"` | all atoms |
+| `([1, 2, 3], "pz")` | a Python list of indices with orbitals |
+
+Atoms and orbitals in one selection are added up. Use a dict to choose the labels: `projections={"Carbon pz": "C:pz"}`. Without `projections`, every group or element is plotted.
+
+Options for both plots:
+- `orbitals=True` splits every selection into s, p, d and f, and `orbitals=["s", "pz"]` into these orbitals.
+- `spin="up"` or `spin="down"` plots one spin channel. A DOS also has `spin="total"`.
+- `group_colors={"C_pz": "red"}` sets the colors.
+
+For bands, `style="color"` draws lines instead of markers. With one selection, the color is its weight. With two, such as `projections=["C", "N"]`, it is the share of the first one.
+
+`get_projection("C:pz")` returns the numbers behind the plots.
+
+Options for reading `vasprun.xml`:
+- `first_index=0` if your indices count from 0, as in ASE.
+- `energy_range=(-10, 10)` limits the bands whose projections are kept, to save memory.
+- `fermi_energy=...` replaces the Fermi energy in the file, for example with that of the self-consistent run.
+
+The names of the high-symmetry points come from `KPOINTS`, `KPATH.in` or `KLABELS` in the same folder. For hybrid functionals, only the k-points with zero weight are used.
+
+The projections of all atoms add up to less than the total, because VASP projects only inside spheres around the atoms.
+
+#### From vaspkit files
+If the folder has `PBAND` or `PDOS` files, these are used unless you set `source="vasprun"`. The atoms in a selection are then the groups that vaspkit was run for.
+```python
+tool = VASP_tool("path/to/PDOS", spin_polarization=True, function="Projected DOS",
+                 groups=["Frame", "Pyridine"])    # PDOS_Frame_UP.dat, PDOS_Frame_DW.dat, ...
+tool.plot_projected_dos(projections=["Frame:p", "Pyridine:pz"], xlim=(-30, 30), ylim=(-2, 2))
+
+tool = VASP_tool("path/to/projected_band", spin_polarization=True, function="Projected band")
+tool.plot_projected_band(ylim=(-3, 3))            # PBAND_SUM_UP_1.dat is group "1"
+```
 
 ## Input Requirements
 - For Band Structure:
@@ -110,9 +138,9 @@ Files with names containing KLABELS, KLINES, and REFORMATTED (without spin polar
 - For DOS:
 A file with a name containing TDOS. The integrated DOS (ITDOS.dat) is skipped.
 - For Projected Bands:
-KLABELS, KLINES and PBAND files.
+vasprun.xml (or vasprun.xml.gz), or KLABELS, KLINES and PBAND files.
 - For Projected DOS:
-PDOS files with the group name in the file name, and UP or DW for spin polarization. The integrated DOS (IPDOS) is skipped.
+vasprun.xml (or vasprun.xml.gz), or PDOS files with the group name in the file name, and UP or DW for spin polarization. The integrated DOS (IPDOS) is skipped.
 
 If several files match, the standard vaspkit name is used first. Figures and projected band files (PBAND) are skipped.
 Ensure files are named appropriately and placed in the same directory specified by files_path.
